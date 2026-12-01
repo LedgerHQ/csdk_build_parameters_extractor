@@ -1,18 +1,35 @@
-use std::{env, fs::File, io::Write, path::Path, process::Command};
+use std::{
+    collections::HashSet,
+    env,
+    fs::{self, File},
+    io::Write,
+    path::Path,
+    process::Command,
+};
 
 use clap::Parser;
-// This program is used to extract build parameters from the Ledger C SDK
-// It runs the `make --trace --dry-run` command and processes the output to extract
-// the defines and cflags used in the build process.
+use serde::Deserialize;
+
+// This program is used to extract build parameters from the Ledger C SDK.
+// For CMake-based apps, it configures via `cmake --preset <target>` and reads
+// `build/<target>/compile_commands.json`. For legacy Makefile-based apps, it
+// runs `make --trace --dry-run` and processes the first `clang -c` command.
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    /// Name of the application to build
+    /// Path to the application to build
     #[arg(short, long)]
     app_path: String,
 
+    /// Target device (nanox, nanosplus, stax, flex, apex_p)
     #[arg(short, long)]
     device: String,
+}
+
+#[derive(Deserialize, Debug)]
+struct CompileCommand {
+    command: String,
+    file: String,
 }
 
 const FILTERED_DEFINES: [&str; 7] = [
@@ -105,6 +122,104 @@ const _FILTERED_CFLAGS: [&str; 17] = [
     "-o",
 ];
 
+fn resolve_target_and_sdk(device: &str) -> (&'static str, &'static str) {
+    match device {
+        "nanox" => ("nanox", "NANOX_SDK"),
+        "nanosplus" => ("nanos2", "NANOSP_SDK"),
+        "stax" => ("stax", "STAX_SDK"),
+        "flex" => ("flex", "FLEX_SDK"),
+        "apex_p" => ("apex_p", "APEX_P_SDK"),
+        _ => panic!(
+            "Unsupported device type '{}'. Supported types are: nanox, nanosplus, stax, flex, apex_p.",
+            device
+        ),
+    }
+}
+
+fn select_compile_command(entries: &[CompileCommand]) -> Option<&str> {
+    entries
+        .iter()
+        .find(|e| e.file.ends_with(".c") && e.command.contains("clang"))
+        .or_else(|| entries.iter().find(|e| e.command.contains("clang")))
+        .map(|e| e.command.as_str())
+}
+
+fn extract_cmake_command(target: &str) -> String {
+    let output = Command::new("cmake")
+        .args(["--preset", target])
+        .output()
+        .expect("Failed to execute cmake");
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        panic!(
+            "cmake --preset {} failed (status: {}):\n{}\n{}",
+            target, output.status, stdout, stderr
+        );
+    }
+
+    let compile_commands_path = Path::new("build").join(target).join("compile_commands.json");
+    let json_content = fs::read_to_string(&compile_commands_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to read {}: {}",
+            compile_commands_path.display(),
+            e
+        )
+    });
+
+    let entries: Vec<CompileCommand> =
+        serde_json::from_str(&json_content).expect("Failed to parse compile_commands.json");
+
+    select_compile_command(&entries)
+        .expect("No clang C compile command found in compile_commands.json")
+        .to_string()
+}
+
+fn extract_make_command() -> String {
+    let output = Command::new("make")
+        .args(["--trace", "--dry-run"])
+        .output()
+        .expect("Failed to execute make");
+
+    let s_out = String::from_utf8_lossy(&output.stdout);
+    s_out
+        .lines()
+        .find(|line| line.contains("clang -c"))
+        .expect("No 'clang -c' line found in make output")
+        .to_string()
+}
+
+fn extract_build_parameters(command: &str) -> (Vec<String>, Vec<String>) {
+    let tokens = shlex::split(command)
+        .unwrap_or_else(|| command.split_whitespace().map(str::to_string).collect());
+
+    let mut defines = Vec::new();
+    let mut cflags = Vec::new();
+    let mut seen_cflags = HashSet::new();
+
+    for word in tokens {
+        if let Some(rest) = word.strip_prefix("-D") {
+            let (name, value) = match rest.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (rest, None),
+            };
+            if !FILTERED_DEFINES.contains(&name) {
+                match value {
+                    Some(v) => defines.push(format!("#define {} {}", name, v)),
+                    None => defines.push(format!("#define {}", name)),
+                }
+            }
+        } else if word.starts_with("-I") {
+            continue;
+        } else if word.starts_with('-') && seen_cflags.insert(word.clone()) {
+            cflags.push(word);
+        }
+    }
+
+    (defines, cflags)
+}
+
 fn main() {
     let args = Args::parse();
     let cur_dir = env::current_dir().expect("Failed to get current directory");
@@ -112,75 +227,32 @@ fn main() {
     let path = Path::new(&args.app_path);
     env::set_current_dir(path).expect("Failed to set current directory");
 
-    match args.device.as_str() {
-        "nanox" => {
-            env::set_var("TARGET", "nanox");
-            env::set_var("BOLOS_SDK", env::var("NANOX_SDK").unwrap());
-        }
-        "nanosplus" => {
-            env::set_var("TARGET", "nanos2");
-            env::set_var("BOLOS_SDK", env::var("NANOSP_SDK").unwrap());
-        }
-        "stax" => {
-            env::set_var("TARGET", "stax");
-            env::set_var("BOLOS_SDK", env::var("STAX_SDK").unwrap());
-        }
-        "flex" => {
-            env::set_var("TARGET", "flex");
-            env::set_var("BOLOS_SDK", env::var("FLEX_SDK").unwrap());
-        }
-        "apex_p" => {
-            env::set_var("TARGET", "apex_p");
-            env::set_var("BOLOS_SDK", env::var("APEX_P_SDK").unwrap());
-        }
-        _ => panic!("Unsupported device type. Supported types are: nanox, nanosplus, stax, flex."),
-    }
+    let (target, sdk_env) = resolve_target_and_sdk(args.device.as_str());
+    env::set_var("TARGET", target);
+    let sdk_path = env::var(sdk_env)
+        .unwrap_or_else(|_| panic!("Environment variable {} is not set", sdk_env));
+    env::set_var("BOLOS_SDK", sdk_path);
 
-    let output = Command::new("make")
-        .args(["--trace", "--dry-run"])
-        .output()
-        .expect("Failed to execute command");
-
-    let s_out = String::from_utf8_lossy(&output.stdout);
+    let compile_cmd = if Path::new("CMakeLists.txt").exists() {
+        extract_cmake_command(target)
+    } else {
+        extract_make_command()
+    };
 
     env::set_current_dir(cur_dir).expect("Failed to reset current directory");
 
+    let (defines, cflags) = extract_build_parameters(&compile_cmd);
+
     let mut define_file = File::create(format!("./c_sdk_build_{}.defines", args.device.as_str()))
         .expect("Failed to create file");
+    for line in &defines {
+        writeln!(define_file, "{}", line).unwrap();
+    }
 
     let mut cflags_file = File::create(format!("./c_sdk_build_{}.cflags", args.device.as_str()))
         .expect("Failed to create cflags file");
-
-    for line in s_out.lines() {
-        //println!("Processing line: {}", line);
-        if line.contains("clang -c") {
-            line.split_whitespace().for_each(|word| {
-                if word.starts_with("-D"){
-                    // Write the word to the file, removing the "-D" prefix
-                    let v = word.trim_start_matches("-D").split('=').collect::<Vec<&str>>();
-                    let bool = FILTERED_DEFINES.iter().any(|&x| x == v[0]);
-                    if !bool {
-                        write!(define_file, "#define ").unwrap();
-                        match v.len() {
-                            1 => write!(define_file, "{}", v[0]).unwrap(),
-                            2 => write!(define_file, "{} {}", v[0], v[1]).unwrap(),
-                            _ => panic!("Unexpected format for define: {}", word),
-                        }
-                        writeln!(define_file).unwrap();
-                    }
-                }
-                else if word.starts_with("-I") {}
-                else if word.starts_with("-") {
-                    //let bool = FILTERED_CFLAGS.iter().any(|&x| x == word);
-                    //if !bool {
-                        // Write the word to the cflags file
-                        writeln!(cflags_file, "{}", word).unwrap();
-                    //}
-                }
-            });
-            //writeln!(cflags_file, "-Wno-unused-command-line-argument").unwrap();
-            break;
-        }
+    for line in &cflags {
+        writeln!(cflags_file, "{}", line).unwrap();
     }
 
     // Compare output files with reference files
@@ -189,21 +261,81 @@ fn main() {
     let curr_define_file = format!("c_sdk_build_{}.defines", args.device.as_str());
     let curr_cflags_file = format!("c_sdk_build_{}.cflags", args.device.as_str());
 
-    let curr_define_contents = std::fs::read_to_string(&curr_define_file).expect("Failed to read current defines file");
-    let curr_cflags_contents = std::fs::read_to_string(&curr_cflags_file).expect("Failed to read current cflags file");
-    let ref_define_contents = std::fs::read_to_string(&ref_define_file).expect("Failed to read reference defines file");
-    let ref_cflags_contents = std::fs::read_to_string(&ref_cflags_file).expect("Failed to read reference cflags file");
+    let curr_define_contents =
+        fs::read_to_string(&curr_define_file).expect("Failed to read current defines file");
+    let curr_cflags_contents =
+        fs::read_to_string(&curr_cflags_file).expect("Failed to read current cflags file");
+    let ref_define_contents =
+        fs::read_to_string(&ref_define_file).expect("Failed to read reference defines file");
+    let ref_cflags_contents =
+        fs::read_to_string(&ref_cflags_file).expect("Failed to read reference cflags file");
 
     if curr_define_contents != ref_define_contents {
-        eprintln!("Current defines file does not match reference for target {}", args.device.as_str());
-        // terminate with error
+        eprintln!(
+            "Current defines file does not match reference for target {}",
+            args.device.as_str()
+        );
         std::process::exit(1);
     }
 
     if curr_cflags_contents != ref_cflags_contents {
-        eprintln!("Current cflags file does not match reference for target {}", args.device.as_str());
-        // terminate with error
+        eprintln!(
+            "Current cflags file does not match reference for target {}",
+            args.device.as_str()
+        );
         std::process::exit(1);
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_cmake_defines_and_deduplicates_cflags() {
+        let cmd = r#"/usr/bin/clang --target=arm-none-eabi -DAPI_LEVEL=27 -DAPPNAME=\"Boilerplate\" -DAPPVERSION=\"2.5.0\" -DAPP_METADATA_COPYRIGHT="\"(c) 2026 Ledger SAS\"" -DMAJOR_VERSION=2 -DSDK_HASH=\"abc\" -DHAVE_SWAP -I/opt/sdk/include -mcpu=cortex-m35p+nodsp -mlittle-endian -mcpu=cortex-m35p+nodsp -mlittle-endian "-DPRINTF(...)=" -Oz -o app.c.obj -c app.c"#;
+
+        let (defines, cflags) = extract_build_parameters(cmd);
+
+        assert_eq!(
+            defines,
+            vec![
+                "#define API_LEVEL 27",
+                r#"#define APPNAME "Boilerplate""#,
+                r#"#define APP_METADATA_COPYRIGHT "(c) 2026 Ledger SAS""#,
+                "#define HAVE_SWAP",
+                "#define PRINTF(...) ",
+            ]
+        );
+        assert_eq!(
+            cflags,
+            vec![
+                "--target=arm-none-eabi",
+                "-mcpu=cortex-m35p+nodsp",
+                "-mlittle-endian",
+                "-Oz",
+                "-o",
+                "-c",
+            ]
+        );
+    }
+
+    #[test]
+    fn selects_first_c_clang_entry() {
+        let entries = vec![
+            CompileCommand {
+                command: "/usr/bin/clang -c foo.S".to_string(),
+                file: "foo.S".to_string(),
+            },
+            CompileCommand {
+                command: "/usr/bin/clang -c app.c".to_string(),
+                file: "src/app.c".to_string(),
+            },
+        ];
+
+        assert_eq!(
+            select_compile_command(&entries),
+            Some("/usr/bin/clang -c app.c")
+        );
+    }
 }
