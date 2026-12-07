@@ -1,7 +1,7 @@
 #define API_LEVEL 27
 #define APPNAME "Boilerplate"
 #define APP_METADATA_AUTHOR "Ledger"
-#define APP_METADATA_COPYRIGHT "(c) 2026 Ledger SAS"
+#define APP_METADATA_COPYRIGHT "unknown"
 #define BAGL_HEIGHT 64
 #define BAGL_WIDTH 128
 #define HAS_LTO
