@@ -102,26 +102,6 @@ const FILTERED_DEFINES: [&str; 7] = [
     "APP_INSTALL_PARAMS_DATA",
 ];
 
-const _FILTERED_CFLAGS: [&str; 17] = [
-    "-c",
-    "-Wall",
-    "-Wextra",
-    "-Wno-main",
-    "-Werror=int-to-pointer-cast",
-    "-Wno-error=int-conversion",
-    "-Wimplicit-fallthrough",
-    "-Wvla",
-    "-Wundef",
-    "-Wshadow",
-    "-Wformat=2",
-    "-Wformat-security",
-    "-Wwrite-strings",
-    "-MMD",
-    "-MT",
-    "-MF",
-    "-o",
-];
-
 fn resolve_target_and_sdk(device: &str) -> (&'static str, &'static str) {
     match device {
         "nanox" => ("nanox", "NANOX_SDK"),
@@ -220,6 +200,26 @@ fn extract_build_parameters(command: &str) -> (Vec<String>, Vec<String>) {
     (defines, cflags)
 }
 
+/// Flags ignored when comparing cflags against the references: they only
+/// drive dependency-file generation and do not affect the compiled code.
+const IGNORED_CFLAGS_IN_COMPARISON: [&str; 3] = ["-MMD", "-MF", "-MT"];
+
+/// Normalizes a cflags file for comparison: drops dependency-generation flags,
+/// removes the quotes around the `--sysroot=` value and ignores flag order.
+fn normalize_cflags(contents: &str) -> Vec<String> {
+    let mut flags: Vec<String> = contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !IGNORED_CFLAGS_IN_COMPARISON.contains(line))
+        .map(|line| match line.strip_prefix("--sysroot=") {
+            Some(value) => format!("--sysroot={}", value.trim_matches('"')),
+            None => line.to_string(),
+        })
+        .collect();
+    flags.sort();
+    flags
+}
+
 fn main() {
     let args = Args::parse();
     let cur_dir = env::current_dir().expect("Failed to get current directory");
@@ -278,7 +278,7 @@ fn main() {
         std::process::exit(1);
     }
 
-    if curr_cflags_contents != ref_cflags_contents {
+    if normalize_cflags(&curr_cflags_contents) != normalize_cflags(&ref_cflags_contents) {
         eprintln!(
             "Current cflags file does not match reference for target {}",
             args.device.as_str()
@@ -317,6 +317,19 @@ mod tests {
                 "-o",
                 "-c",
             ]
+        );
+    }
+
+    #[test]
+    fn normalize_cflags_ignores_order_sysroot_quotes_and_dep_flags() {
+        let generated = "--target=arm-none-eabi\n--sysroot=/usr/lib/arm-none-eabi\n-Oz\n";
+        let reference =
+            "-Oz\n--sysroot=\"/usr/lib/arm-none-eabi\"\n-MMD\n-MT\n--target=arm-none-eabi\n-MF\n";
+
+        assert_eq!(normalize_cflags(generated), normalize_cflags(reference));
+        assert_ne!(
+            normalize_cflags(generated),
+            normalize_cflags("--target=arm-none-eabi\n--sysroot=/usr/lib/arm-none-eabi\n-Oz\n-flto\n")
         );
     }
 
