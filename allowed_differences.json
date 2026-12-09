@@ -1,0 +1,12 @@
+{
+  "all": {
+    "defines": {
+      "APPNAME": "App metadata of app-boilerplate, not a C SDK setting",
+      "APP_METADATA_*": "App metadata of app-boilerplate, not a C SDK setting",
+      "HAVE_SWAP": "Swap support is enabled by app-boilerplate itself, not by the C SDK"
+    },
+    "cflags": {
+      "-W*": "Warning options do not change the generated code"
+    }
+  }
+}
