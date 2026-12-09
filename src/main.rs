@@ -204,13 +204,25 @@ fn extract_build_parameters(command: &str) -> (Vec<String>, Vec<String>) {
 /// drive dependency-file generation and do not affect the compiled code.
 const IGNORED_CFLAGS_IN_COMPARISON: [&str; 3] = ["-MMD", "-MF", "-MT"];
 
-/// Normalizes a cflags file for comparison: drops dependency-generation flags,
-/// removes the quotes around the `--sysroot=` value and ignores flag order.
+/// Flag prefixes ignored when comparing cflags: they embed the absolute path of
+/// the app on disk (e.g. `-fmacro-prefix-map=/path/to/app/=`), so they differ
+/// from one checkout to another without affecting the compiled code.
+const IGNORED_CFLAG_PREFIXES_IN_COMPARISON: [&str; 1] = ["-fmacro-prefix-map="];
+
+/// Normalizes a cflags file for comparison: drops dependency-generation flags
+/// and app-path-dependent flags, removes the quotes around the `--sysroot=`
+/// value and ignores flag order.
 fn normalize_cflags(contents: &str) -> Vec<String> {
     let mut flags: Vec<String> = contents
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !IGNORED_CFLAGS_IN_COMPARISON.contains(line))
+        .filter(|line| {
+            !line.is_empty()
+                && !IGNORED_CFLAGS_IN_COMPARISON.contains(line)
+                && !IGNORED_CFLAG_PREFIXES_IN_COMPARISON
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix))
+        })
         .map(|line| match line.strip_prefix("--sysroot=") {
             Some(value) => format!("--sysroot={}", value.trim_matches('"')),
             None => line.to_string(),
@@ -331,6 +343,12 @@ mod tests {
             normalize_cflags(generated),
             normalize_cflags("--target=arm-none-eabi\n--sysroot=/usr/lib/arm-none-eabi\n-Oz\n-flto\n")
         );
+    }
+
+    #[test]
+    fn normalize_cflags_ignores_app_path_macro_prefix_map() {
+        let generated = "-Oz\n-fmacro-prefix-map=/apps/apps/app-boilerplate/=\n";
+        assert_eq!(normalize_cflags(generated), normalize_cflags("-Oz\n"));
     }
 
     #[test]
