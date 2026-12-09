@@ -10,6 +10,8 @@ use std::{
 use clap::Parser;
 use serde::Deserialize;
 
+mod rust_sdk;
+
 // This program is used to extract build parameters from the Ledger C SDK.
 // For CMake-based apps, it configures via `cmake --preset <target>` and reads
 // `build/<target>/compile_commands.json`. For legacy Makefile-based apps, it
@@ -24,6 +26,17 @@ struct Args {
     /// Target device (nanox, nanosplus, stax, flex, apex_p)
     #[arg(short, long)]
     device: String,
+
+    /// Path to a ledger-device-rust-sdk checkout. When given, the build
+    /// parameters are compared with the ones its ledger_secure_sdk_sys build
+    /// script uses to build the C SDK, instead of the files in references/.
+    #[arg(long)]
+    rust_sdk: Option<String>,
+
+    /// With --rust-sdk: JSON file listing the differences allowed between the
+    /// C build and the Rust SDK, each with the reason it is fine.
+    #[arg(long, default_value = "allowed_differences.json")]
+    allowed_differences: String,
 }
 
 #[derive(Deserialize, Debug)]
@@ -201,8 +214,9 @@ fn extract_build_parameters(command: &str) -> (Vec<String>, Vec<String>) {
 }
 
 /// Flags ignored when comparing cflags against the references: they only
-/// drive dependency-file generation and do not affect the compiled code.
-const IGNORED_CFLAGS_IN_COMPARISON: [&str; 3] = ["-MMD", "-MF", "-MT"];
+/// drive dependency-file generation or name the input and output files, and
+/// do not affect the compiled code.
+const IGNORED_CFLAGS_IN_COMPARISON: [&str; 5] = ["-MMD", "-MF", "-MT", "-c", "-o"];
 
 /// Flag prefixes ignored when comparing cflags: they embed the absolute path of
 /// the app on disk (e.g. `-fmacro-prefix-map=/path/to/app/=`), so they differ
@@ -243,7 +257,7 @@ fn main() {
     env::set_var("TARGET", target);
     let sdk_path = env::var(sdk_env)
         .unwrap_or_else(|_| panic!("Environment variable {} is not set", sdk_env));
-    env::set_var("BOLOS_SDK", sdk_path);
+    env::set_var("BOLOS_SDK", &sdk_path);
 
     let compile_cmd = if Path::new("CMakeLists.txt").exists() {
         extract_cmake_command(target)
@@ -265,6 +279,20 @@ fn main() {
         .expect("Failed to create cflags file");
     for line in &cflags {
         writeln!(cflags_file, "{}", line).unwrap();
+    }
+
+    if let Some(rust_sdk_path) = &args.rust_sdk {
+        let ok = compare_with_rust_sdk(
+            &args,
+            Path::new(rust_sdk_path),
+            Path::new(&sdk_path),
+            &defines,
+            &cflags,
+        );
+        if !ok {
+            std::process::exit(1);
+        }
+        return;
     }
 
     // Compare output files with reference files
@@ -297,6 +325,53 @@ fn main() {
         );
         std::process::exit(1);
     }
+}
+
+/// Compares the C build parameters with the ones the Rust SDK uses, prints
+/// a report and returns whether every difference is allowed.
+fn compare_with_rust_sdk(
+    args: &Args,
+    rust_sdk_path: &Path,
+    c_sdk_path: &Path,
+    defines: &[String],
+    cflags: &[String],
+) -> bool {
+    let device = args.device.as_str();
+    let rust = rust_sdk::rust_sdk_parameters(rust_sdk_path, device, c_sdk_path);
+    let allowed = rust_sdk::load_allowed_differences(Path::new(&args.allowed_differences));
+
+    let c_defines = rust_sdk::parse_c_defines(defines);
+    let c_cflags = normalize_cflags(&cflags.join("\n")).into_iter().collect();
+    let differences = rust_sdk::compare(&c_defines, &c_cflags, &rust);
+    let report = rust_sdk::classify(&differences, &allowed, device);
+
+    println!("== {device}: C build vs Rust SDK");
+    for line in &rust.dropped_define_lines {
+        println!("  ERROR  ignored by build.rs (it only reads 2 or 3 words): {line}");
+    }
+    for difference in &report.unexpected {
+        println!("  ERROR  {}", difference.description);
+    }
+    for (difference, reason) in &report.allowed {
+        println!("  allowed  {} ({})", difference.description, reason);
+    }
+    for (kind, pattern) in &report.stale {
+        let kind = match kind {
+            rust_sdk::Kind::Define => "define",
+            rust_sdk::Kind::Cflag => "cflag",
+        };
+        println!("  warning  allowed {kind} '{pattern}' matches no difference: remove it?");
+    }
+
+    let ok = report.unexpected.is_empty() && rust.dropped_define_lines.is_empty();
+    if ok {
+        println!("  OK: no unexpected difference");
+    } else {
+        eprintln!(
+            "C SDK build parameters of the Rust SDK do not match the C build for target {device}"
+        );
+    }
+    ok
 }
 
 #[cfg(test)]

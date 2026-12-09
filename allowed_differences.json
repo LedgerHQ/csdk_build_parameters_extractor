@@ -1,0 +1,20 @@
+{
+  "all": {
+    "defines": {
+      "APPNAME": "App metadata of app-boilerplate, not a C SDK setting",
+      "APP_METADATA_*": "App metadata of app-boilerplate, not a C SDK setting",
+      "HAVE_SWAP": "Swap support is enabled by app-boilerplate itself (ENABLE_SWAP), not by the C SDK",
+      "API_LEVEL": "Only used by the C SDK's app metadata (src/app_metadata.c), which the Rust SDK does not compile; build.rs reads it from Makefile.defines and passes it to Rust through cargo:rustc-env",
+      "TARGET": "Only used by the C SDK's app metadata (src/app_metadata.c), which the Rust SDK does not compile; build.rs passes it to Rust through cargo:rustc-env",
+      "TARGET_NAME": "Only used by the C SDK's app metadata (src/app_metadata.c), which the Rust SDK does not compile; build.rs passes it to Rust through cargo:rustc-env",
+      "SDK_NAME": "Only used by the C SDK's app metadata (src/app_metadata.c), which the Rust SDK does not compile; build.rs passes it to Rust through cargo:rustc-env",
+      "HAS_LTO": "Set by the C SDK together with -flto; the Rust SDK builds the C SDK without LTO, where the __stack_chk_fail fallback it enables in src/stack_protector.c is not needed",
+      "PRINTF(...)": "Same result in the Rust SDK: without HAVE_PRINTF, include/os_print.h defines PRINTF(...) as empty",
+      "NBGL_KEYPAD": "App option in the C SDK (ENABLE_NBGL_KEYPAD), not enabled by app-boilerplate; the Rust SDK enables it for its NbglKeypad wrapper (ledger_device_sdk/src/nbgl/nbgl_keypad.rs)"
+    },
+    "cflags": {
+      "-W*": "Warning options do not change the generated code",
+      "-flto": "The Rust SDK builds the C SDK as a regular static library, without LTO: Rust links it as native code"
+    }
+  }
+}
