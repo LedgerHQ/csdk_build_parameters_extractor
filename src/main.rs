@@ -27,14 +27,14 @@ struct Args {
     #[arg(short, long)]
     device: String,
 
-    /// Path to a ledger-device-rust-sdk checkout. When given, the build
-    /// parameters are compared with the ones its ledger_secure_sdk_sys build
-    /// script uses to build the C SDK, instead of the files in references/.
+    /// Path to a ledger-device-rust-sdk checkout: the build parameters are
+    /// compared with the ones its ledger_secure_sdk_sys build script uses to
+    /// build the C SDK.
     #[arg(long)]
-    rust_sdk: Option<String>,
+    rust_sdk: String,
 
-    /// With --rust-sdk: JSON file listing the differences allowed between the
-    /// C build and the Rust SDK, each with the reason it is fine.
+    /// JSON file listing the differences allowed between the C build and the
+    /// Rust SDK, each with the reason it is fine.
     #[arg(long, default_value = "allowed_differences.json")]
     allowed_differences: String,
 }
@@ -213,7 +213,7 @@ fn extract_build_parameters(command: &str) -> (Vec<String>, Vec<String>) {
     (defines, cflags)
 }
 
-/// Flags ignored when comparing cflags against the references: they only
+/// Flags ignored when comparing cflags with the Rust SDK's: they only
 /// drive dependency-file generation or name the input and output files, and
 /// do not affect the compiled code.
 const IGNORED_CFLAGS_IN_COMPARISON: [&str; 5] = ["-MMD", "-MF", "-MT", "-c", "-o"];
@@ -281,48 +281,14 @@ fn main() {
         writeln!(cflags_file, "{}", line).unwrap();
     }
 
-    if let Some(rust_sdk_path) = &args.rust_sdk {
-        let ok = compare_with_rust_sdk(
-            &args,
-            Path::new(rust_sdk_path),
-            Path::new(&sdk_path),
-            &defines,
-            &cflags,
-        );
-        if !ok {
-            std::process::exit(1);
-        }
-        return;
-    }
-
-    // Compare output files with reference files
-    let ref_define_file = format!("references/c_sdk_build_{}.defines", args.device.as_str());
-    let ref_cflags_file = format!("references/c_sdk_build_{}.cflags", args.device.as_str());
-    let curr_define_file = format!("c_sdk_build_{}.defines", args.device.as_str());
-    let curr_cflags_file = format!("c_sdk_build_{}.cflags", args.device.as_str());
-
-    let curr_define_contents =
-        fs::read_to_string(&curr_define_file).expect("Failed to read current defines file");
-    let curr_cflags_contents =
-        fs::read_to_string(&curr_cflags_file).expect("Failed to read current cflags file");
-    let ref_define_contents =
-        fs::read_to_string(&ref_define_file).expect("Failed to read reference defines file");
-    let ref_cflags_contents =
-        fs::read_to_string(&ref_cflags_file).expect("Failed to read reference cflags file");
-
-    if curr_define_contents != ref_define_contents {
-        eprintln!(
-            "Current defines file does not match reference for target {}",
-            args.device.as_str()
-        );
-        std::process::exit(1);
-    }
-
-    if normalize_cflags(&curr_cflags_contents) != normalize_cflags(&ref_cflags_contents) {
-        eprintln!(
-            "Current cflags file does not match reference for target {}",
-            args.device.as_str()
-        );
+    let ok = compare_with_rust_sdk(
+        &args,
+        Path::new(&args.rust_sdk),
+        Path::new(&sdk_path),
+        &defines,
+        &cflags,
+    );
+    if !ok {
         std::process::exit(1);
     }
 }
